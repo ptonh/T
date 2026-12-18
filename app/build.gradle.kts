@@ -17,7 +17,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.phoneshare.app"
+        applicationId = "com.phone.app"
         minSdk = 26
         targetSdk = 34
         versionCode = 67
