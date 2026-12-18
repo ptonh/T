@@ -67,7 +67,7 @@ class TvSyncService : Service() {
                 } catch (e: Throwable) {
                     try { Logx.add("TV同步: " + e.javaClass.simpleName) } catch (_: Throwable) {}
                 }
-                handler.postDelayed(this@loop, 3000L)
+                handler.postDelayed(this, 3000L)
             }, "tv-sync").start()
         }
     }
