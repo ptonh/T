@@ -1,0 +1,6 @@
+# 复制成 tv_account.properties（放工程根目录），或放到 <用户目录>/.phoneshare/tv_account.properties（推荐）。
+# 编译时会自动转成密文写入 app/src/main/assets/tv_account.b64；明文不会进 APK。
+# 真实的 tv_account.properties 不要提交、不要发给别人，也不要连同工程压缩包上传。
+name=内置账号名
+apw=账号密码
+pass=聊天的登录口令（必须和服务器的登录口令一致；电视登录时输入的也是它）

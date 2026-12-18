@@ -30,41 +30,11 @@ class ShareService : Service() {
         const val ACTION_STOP = "com.phoneshare.app.STOP"
         const val ACTION_REVOKE = "com.phoneshare.app.REVOKE"
         const val ACTION_NATIVE = "com.phoneshare.app.NATIVE"
-        const val ACTION_NATIVE_CAM = "com.phoneshare.app.NATIVE_CAM"
         const val ACTION_REFRESH = "com.phoneshare.app.REFRESH"
         /** 远程语音 / 视频通话（不需要录屏授权）。extras：base / auth / room / short / kbps / video */
         const val ACTION_CALL = "com.phoneshare.app.CALL"
-        /** 屏幕共享专用渠道，勿与远程通话、聊天保持连接混用 */
         private const val CHANNEL_ID = "share"
-        /** 远程语音/视频专用渠道，与 share、chat_keep* 独立 */
-        private const val CHANNEL_CALL = "remote_call"
         private const val NOTI_ID = 1
-
-        /** 通知渠道；应用一启动（PhoneShareApp）就建好，不用等到第一次用到。已存在的渠道系统不会改，重复调用没副作用。 */
-        const val CHANNEL_ALERT = "share_alert"
-
-        @JvmStatic
-        fun ensureChannels(ctx: Context) {
-            if (Build.VERSION.SDK_INT < 26) return
-            try {
-                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                // 屏幕共享 / 摄像头共享进行中的常驻通知：低重要度，不响不弹
-                nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "屏幕共享", NotificationManager.IMPORTANCE_LOW))
-                // 需要用户注意的提醒（退出登录、无障碍被关）：原来借用 share 渠道，现在独立，避免被常驻通知的低重要度压住
-                nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERT, "屏幕共享提醒", NotificationManager.IMPORTANCE_HIGH))
-                // 远程语音 / 视频通话进行中
-                try { nm.deleteNotificationChannel("share_call") } catch (_: Throwable) {}
-                val ch = NotificationChannel(CHANNEL_CALL, "远程语音视频", NotificationManager.IMPORTANCE_LOW)
-                ch.setDescription("远程语音 / 视频通话进行中的提示")
-                ch.setShowBadge(false)
-                ch.enableLights(false)
-                ch.enableVibration(false)
-                ch.setSound(null, null)
-                nm.createNotificationChannel(ch)
-            } catch (_: Throwable) {}
-        }
-        /** 远程通话通知 id，与屏幕共享 NOTI_ID 分开，避免互相覆盖 */
-        private const val CALL_NOTI_ID = 3
         @Volatile
         var running = false
 
@@ -75,11 +45,6 @@ class ShareService : Service() {
         fun startForNative(ctx: Context, data: Intent) {
             val i = Intent(ctx, ShareService::class.java).setAction(ACTION_NATIVE)
             i.putExtra("data", data)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
-        }
-
-        fun startForNativeCam(ctx: Context) {
-            val i = Intent(ctx, ShareService::class.java).setAction(ACTION_NATIVE_CAM)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
@@ -108,8 +73,7 @@ class ShareService : Service() {
 
     private val stateListener: (String) -> Unit = { st ->
         handler.post {
-            // 仅屏幕共享随控制授权状态刷新；远程通话用独立渠道，不在这里改
-            if (running && callModeNow == 0) {
+            if (running) {
                 try {
                     val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTI_ID, buildNotification(st == "granted"))
@@ -129,11 +93,7 @@ class ShareService : Service() {
             }
             try {
                 val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                if (callModeNow != 0) {
-                    nm.notify(CALL_NOTI_ID, buildCallNotification())
-                } else {
-                    nm.notify(NOTI_ID, buildNotification(ControlHandler.isGranted()))
-                }
+                nm.notify(NOTI_ID, buildNotification(ControlHandler.isGranted()))
             } catch (_: Throwable) {}
             return START_NOT_STICKY
         }
@@ -166,21 +126,20 @@ class ShareService : Service() {
         if (intent?.action == ACTION_CALL) return startCall(intent ?: return START_NOT_STICKY)
 
         val isNative = intent?.action == ACTION_NATIVE
-        val isNativeCam = intent?.action == ACTION_NATIVE_CAM
-        if (isNative || isNativeCam) {
-            val okFg = if (isNativeCam) startFgCam() else startFg(true)
-            if (!okFg) {
-                Logx.add("ShareService: 无法进入前台，放弃启动")
+        if (!startFg(isNative)) {
+            Logx.add("ShareService: 无法进入前台，放弃启动")
+            if (isNative) {
                 try { NativeShare.failStart() } catch (_: Throwable) {}
-                stopSelf()
-                return START_NOT_STICKY
             }
-            acquireWake()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        acquireWake()
+
+        if (isNative) {
             nativeMode = true
             running = true
-            if (!isNativeCam) {
-                ControlHandler.addStateListener(stateListener)
-            }
+            ControlHandler.addStateListener(stateListener)
             try { NativeShare.onServiceReady() } catch (e: Throwable) {
                 Logx.add("ShareService: onServiceReady 失败 " + e.message)
             }
@@ -326,19 +285,11 @@ class ShareService : Service() {
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                // 与 share、chat_keep* 完全独立的渠道
-                try { nm.deleteNotificationChannel("share_call") } catch (_: Throwable) {}
-                val ch = NotificationChannel(CHANNEL_CALL, "远程语音视频", NotificationManager.IMPORTANCE_LOW)
-                ch.setDescription("远程语音 / 视频通话进行中的提示")
-                ch.setShowBadge(false)
-                ch.enableLights(false)
-                ch.enableVibration(false)
-                ch.setSound(null, null)
-                nm.createNotificationChannel(ch)
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "屏幕共享", NotificationManager.IMPORTANCE_LOW))
             }
         } catch (_: Throwable) {}
-        val n = try { buildCallNotification() } catch (e: Throwable) {
-            Logx.add("ShareService buildCallNotification 失败: " + e.message)
+        val n = try { buildNotification(false) } catch (e: Throwable) {
+            Logx.add("ShareService buildNotification 失败: " + e.message)
             return false
         }
         return try {
@@ -349,62 +300,15 @@ class ShareService : Service() {
                 ) {
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 }
-                startForeground(CALL_NOTI_ID, n, type)
+                startForeground(NOTI_ID, n, type)
             } else {
-                startForeground(CALL_NOTI_ID, n)
+                startForeground(NOTI_ID, n)
             }
             true
         } catch (e: Throwable) {
             Logx.add("ShareService 通话 startForeground 失败: " + e.message)
             false
         }
-    }
-
-    /** 远程语音/视频专用通知：独立渠道 remote_call，带结束入口。 */
-    private fun buildCallNotification(): Notification {
-        val stopIntent = Intent(this, ShareService::class.java).setAction(ACTION_STOP)
-        val stopPi = PendingIntent.getService(
-            this, 30, stopIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val openIntent = Intent(this, ChatActivity::class.java)
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        val openPi = PendingIntent.getActivity(
-            this, 31, openIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val title = if (callModeNow == 2) "视频通话中" else "语音通话中"
-        val text = "点「结束通话」可挂断"
-        val endAction = Notification.Action.Builder(
-            Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
-            "结束通话",
-            stopPi
-        ).build()
-        val b = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, CHANNEL_CALL)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        b.setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openPi)
-            .addAction(endAction)
-        if (Build.VERSION.SDK_INT < 26) {
-            @Suppress("DEPRECATION")
-            b.setPriority(Notification.PRIORITY_LOW)
-            @Suppress("DEPRECATION")
-            b.setSound(null)
-            @Suppress("DEPRECATION")
-            b.setVibrate(null)
-        }
-        if (Build.VERSION.SDK_INT >= 31) {
-            b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-        }
-        return b.build()
     }
 
     /** 通话期间：通信模式 + 扬声器；结束后恢复。 */
@@ -534,9 +438,6 @@ class ShareService : Service() {
     }
 
     private fun buildNotification(granted: Boolean): Notification {
-        // 远程语音/视频走独立渠道与独立构建，不进屏幕共享通知
-        if (callModeNow != 0) return buildCallNotification()
-
         val stopIntent = Intent(this, ShareService::class.java).setAction(ACTION_STOP)
         val pi = PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val revokeIntent = Intent(this, ShareService::class.java).setAction(ACTION_REVOKE)
@@ -547,20 +448,21 @@ class ShareService : Service() {
             Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "停止共享", pi
         ).build()
         val code = try { NativeShare.pairCode } catch (_: Throwable) { "" }
-        val title = when {
+        val callLabel = if (callModeNow == 2) "视频通话中" else "语音通话中"
+        val title = if (callModeNow != 0) callLabel else when {
             granted -> "屏幕共享中 · 对方可控制"
             code.isNotEmpty() -> "屏幕共享中 · 配对码 $code"
             else -> "屏幕共享中"
         }
-        val text = when {
+        val text = if (callModeNow != 0) "本机正在被远程通话，点「停止共享」可挂断" else when {
             granted -> "点「撤销控制」可取消对方操作权限"
             code.isNotEmpty() -> "把配对码告诉对方以开启控制（勿截图发群）"
             else -> "正在共享屏幕画面"
         }
         val publicN = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle("屏幕共享中")
-            .setContentText("正在共享屏幕画面")
+            .setContentTitle(if (callModeNow != 0) callLabel else "屏幕共享中")
+            .setContentText(if (callModeNow != 0) "正在远程通话" else "正在共享屏幕画面")
             .setContentIntent(openPi)
             .setOngoing(true)
             .build()
@@ -583,42 +485,6 @@ class ShareService : Service() {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
         return b.build()
-    }
-
-    private fun startFgCam(): Boolean {
-        // 通知渠道必须在 startForeground 之前就存在，否则系统会异步抛出
-        // CannotPostForegroundServiceNotificationException（Bad notification for startForeground），
-        // 应用直接崩溃，这里的 try/catch 接不到。原来只有 startFg()（屏幕共享）会建这个渠道。
-        try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, "屏幕共享", NotificationManager.IMPORTANCE_LOW)
-                )
-            }
-        } catch (_: Throwable) {}
-        val n = try { buildNotification(false) } catch (_: Throwable) {
-            Notification.Builder(this, CHANNEL_ID).setContentTitle("摄像头共享").setSmallIcon(android.R.drawable.ic_menu_camera).build()
-        }
-        return try {
-            if (Build.VERSION.SDK_INT >= 30) {
-                startForeground(NOTI_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
-            } else {
-                @Suppress("DEPRECATION")
-                startForeground(NOTI_ID, n)
-            }
-            true
-        } catch (e: Throwable) {
-            Logx.add("ShareService startFgCam 失败: " + e.message)
-            try {
-                @Suppress("DEPRECATION")
-                startForeground(NOTI_ID, n)
-                true
-            } catch (e2: Throwable) {
-                Logx.add("ShareService startFgCam 全部失败: " + e2.message)
-                false
-            }
-        }
     }
 
     private fun startFg(native: Boolean = false): Boolean {

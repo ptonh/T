@@ -108,11 +108,11 @@ object RemoteLogout {
         try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= 26) {
-                val ch = NotificationChannel("share_alert", "屏幕共享提醒", NotificationManager.IMPORTANCE_HIGH)
+                val ch = NotificationChannel("share", "屏幕共享", NotificationManager.IMPORTANCE_DEFAULT)
                 nm.createNotificationChannel(ch)
             }
             val b = if (Build.VERSION.SDK_INT >= 26) {
-                Notification.Builder(ctx, "share_alert")
+                Notification.Builder(ctx, "share")
             } else {
                 @Suppress("DEPRECATION")
                 Notification.Builder(ctx)

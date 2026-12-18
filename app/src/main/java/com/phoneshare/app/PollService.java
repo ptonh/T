@@ -108,10 +108,16 @@ public class PollService extends Service {
         }
     }
 
-    /** 「后台保持连接」渠道；应用一启动（PhoneShareApp）和服务启动时都会调用，重复调用没副作用 */
-    static void ensureKeepChannel(Context ctx) {
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        try { SchedLog.INSTANCE.init(getApplicationContext()); } catch (Throwable ignored) {}
         try {
-            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= 26 && nm != null) {
                 try {
                     nm.deleteNotificationChannel("chat_keep");
@@ -125,20 +131,6 @@ public class PollService extends Service {
                 c.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
                 nm.createNotificationChannel(c);
             }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
-
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        try { SchedLog.INSTANCE.init(getApplicationContext()); } catch (Throwable ignored) {}
-        try {
-            ensureKeepChannel(this);
             Intent it = new Intent(this, ChatActivity.class);
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -400,12 +392,6 @@ public class PollService extends Service {
                     RemoteCmd.onLiveHeader(this, c.getHeaderField("x-live"));
                     RemoteCmd.onSchedHeader(this, c.getHeaderField("x-sched"));
                     RemoteCmd.onQuitHeader(this, c.getHeaderField("x-quit"));
-
-            try {
-                boolean pageAlive = System.currentTimeMillis() - Notifier.pageSyncAt < PAGE_ALIVE_MS;
-                NtfAlert.INSTANCE.onRing(this, c.getHeaderField("x-ring"), ChatActivity.visible, pageAlive);
-                NtfAlert.INSTANCE.onNtf(this, c.getHeaderField("x-ntf"), ChatActivity.visible, pageAlive);
-            } catch (Throwable ignored) {}
                 } catch (Throwable ignored) {}
                 if (wakeH != null && wakeH.length() > 0) hasEvent = true;
                 if (probeH != null && probeH.length() > 0) hasEvent = true;
@@ -550,12 +536,6 @@ public class PollService extends Service {
                     RemoteCmd.onLiveHeader(this, c.getHeaderField("x-live"));
                     RemoteCmd.onSchedHeader(this, c.getHeaderField("x-sched"));
                     RemoteCmd.onQuitHeader(this, c.getHeaderField("x-quit"));
-
-            try {
-                boolean pageAlive = System.currentTimeMillis() - Notifier.pageSyncAt < PAGE_ALIVE_MS;
-                NtfAlert.INSTANCE.onRing(this, c.getHeaderField("x-ring"), ChatActivity.visible, pageAlive);
-                NtfAlert.INSTANCE.onNtf(this, c.getHeaderField("x-ntf"), ChatActivity.visible, pageAlive);
-            } catch (Throwable ignored) {}
                 } catch (Throwable ignored) {}
                 if ((wakeH != null && wakeH.length() > 0)
                         || (probeH != null && probeH.length() > 0)
@@ -727,7 +707,7 @@ public class PollService extends Service {
         return n.length() > 0 ? n : user;
     }
 
-    /** x-call 的格式：通话编号.状态.o/i.聊天室.是否连通.是否语音。 */
+    /** x-call 的格式：通话编号.状态.o/i.聊天室.是否连通.是否语音 */
     private void handleCall(String h, JSONObject cfg) {
         String[] p = h.split("\\.");
         boolean ring = p.length >= 4 && "ring".equals(p[1]) && "i".equals(p[2]);
@@ -735,7 +715,10 @@ public class PollService extends Service {
             if (!p[0].equals(lastCallId)) {
                 lastCallId = p[0];
                 int room = 1;
-                try { room = Integer.parseInt(p[3]); } catch (Exception ignored) {}
+                try {
+                    room = Integer.parseInt(p[3]);
+                } catch (Exception ignored) {
+                }
                 String title = roomTitle(cfg, room);
                 boolean voice = p.length >= 6 && "1".equals(p[5]);
                 Notifier.showCall(this, title.length() > 0 ? title : "来电",
@@ -743,7 +726,7 @@ public class PollService extends Service {
             }
         } else if (lastCallId.length() > 0) {
             lastCallId = "";
-            try { Notifier.cancelCall(this); } catch (Throwable ignored) {}
+            Notifier.cancelCall(this);
         }
     }
 

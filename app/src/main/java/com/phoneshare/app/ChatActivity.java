@@ -3,7 +3,6 @@ package com.phoneshare.app;
 import android.Manifest;
 import android.annotation.TargetApi;
 import android.app.Activity;
-import android.app.KeyguardManager;
 import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -36,7 +35,6 @@ import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.os.Environment;
 import android.os.Message;
 import androidx.core.app.ActivityCompat;
@@ -53,9 +51,6 @@ import android.graphics.Color;
 import android.view.WindowManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
-import androidx.core.view.WindowInsetsControllerCompat;
-import androidx.core.view.WindowInsetsCompat;
-import androidx.core.view.WindowCompat;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -103,7 +98,6 @@ public class ChatActivity extends Activity {
     private static final int REQ_STORAGE = 2;
     private static final int REQ_NOTIF = 4;
     private static final int REQ_FILE = 3;
-    private static final int REQ_CALL_PERM = 5;
 
     // 下载时网页把文件转成 base64 文本传给软件，限制大小防止内存溢出（约 50MB 文件）
     private static final int MAX_DATA_CHARS = 70 * 1024 * 1024;
@@ -175,91 +169,12 @@ public class ChatActivity extends Activity {
 
     private FrameLayout root;
     private WebView webView;
-
-    /** 供原生 cam 预览叠层使用 */
-    public FrameLayout overlayRoot() { return root; }
-    public WebView chatWebView() { return webView; }
-    public boolean isSplashVisible() { return splashShown && !splashRemoved; }
     private ImageView splashView;
     private boolean splashShown = false;
     private boolean splashRemoved = false;
     private final Handler splashHandler = new Handler(Looper.getMainLooper());
     private volatile boolean edgeOn = false;
     private volatile int topInset = 0;
-    private int kbPad = 0;
-    private static final int KB_HOLD_MS = 100;
-    private static final boolean KB_FOLLOW = false;
-    private boolean kbAnimating = false;
-    private boolean followBroken = false;
-    private int animTarget = 0;
-    private int animFrameCount = 0;
-    private long animStartAt = 0L;
-    private final java.util.HashSet<Integer> animImeValues = new java.util.HashSet<Integer>();
-    private final java.util.ArrayList<long[]> kbSamples = new java.util.ArrayList<long[]>(); // [t, pad]
-    private int kbLagMs = 110;
-    private boolean animCapLogged = false;
-    private long animEndAt = 0L;
-    private boolean kbLagTailing = false;
-    private final Runnable kbAnimWatchdog = new Runnable() {
-        @Override public void run() {
-            try {
-                if (kbAnimating || kbLagTailing) {
-                    finishKbFollow("保险");
-                }
-            } catch (Throwable ignored) {}
-        }
-    };
-    private final Runnable kbLagTail = new Runnable() {
-        @Override public void run() {
-            try {
-                if (!kbLagTailing || root == null) return;
-                long now = android.os.SystemClock.uptimeMillis();
-                int follow = sampleLatest();
-                int lagged = sampleAt(now - kbLagMs);
-                int pad = Math.max(follow, lagged);
-                if (pad != kbPad) {
-                    kbPad = pad;
-                    updateWebViewTopMargin();
-                }
-                if (animEndAt > 0L && now - animEndAt >= kbLagMs) {
-                    finishKbFollow("延迟收尾");
-                } else {
-                    try { root.postOnAnimation(this); } catch (Throwable e) {
-                        try { root.postDelayed(this, 16); } catch (Throwable ignored) {}
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-    };
-    private int lastIme = -1;
-    private boolean imeWorks = false;
-    private int settledKb = 0;
-    private int heldKb = 0;
-    private long heldSince = 0L;
-    private long hideAt = 0L;
-    private int lastKbScreenH = 0;
-    private final Runnable kbRecheck = new Runnable() {
-        @Override public void run() {
-            try {
-                // 保持结束：定时到点
-                if (kbHoldLogActive) {
-                    long now = android.os.SystemClock.uptimeMillis();
-                    long held = hideAt > 0L ? (now - hideAt) : 0L;
-                    try {
-                        Logx.INSTANCE.add("[键盘保持] 结束 t=" + now + " 保持了=" + held + "毫秒 原因=定时");
-                    } catch (Throwable ignored2) {}
-                    kbHoldLogActive = false;
-                }
-                applyKeyboardInset(lastIme);
-            } catch (Throwable ignored) {}
-        }
-    };
-    // 仅诊断用，不改行为
-    private int lastRawImeKb = -1;
-    private int lastRawVisKb = -1;
-    private int lastRawGap = -1;
-    private boolean kbHoldLogActive = false;
-    private final android.os.Handler touchDiagHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private volatile boolean lightIcons = false;
     private AppChrome chrome;
     private SharedPreferences prefs;
@@ -288,8 +203,6 @@ public class ChatActivity extends Activity {
     private volatile boolean resumed = false;
     /** 软件是否在前台可见（后台查询服务据此决定要不要查） */
     static volatile boolean visible = false;
-    private int pendingNtfRoom = 0;
-    private boolean pageLoaded = false;
     /** 远程退出登录时取当前实例通知网页 */
     static WeakReference<ChatActivity> current;
 
@@ -311,16 +224,6 @@ public class ChatActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        try {
-            String vn = "?";
-            int vc = 0;
-            try {
-                android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
-                vn = pi.versionName != null ? pi.versionName : "?";
-                vc = pi.versionCode;
-            } catch (Throwable ignored) {}
-            Logx.INSTANCE.add("[版本] name=" + vn + " code=" + vc);
-        } catch (Throwable ignored) {}
 
         prefs = getSharedPreferences("app_prefs", MODE_PRIVATE);
         chatUrl = prefs.getString("chat_url", "");
@@ -336,22 +239,15 @@ public class ChatActivity extends Activity {
 
         Notifier.init(this);
         new Thread(new Runnable() { public void run() { try { LanFetcher.cleanupStale(ChatActivity.this); } catch (Throwable ignored) {} } }).start(); // 安卓 13 会在这时弹出"允许通知"
-        boolean askedNotif = false;
         if (Build.VERSION.SDK_INT >= 33) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 ActivityCompat.requestPermissions(this,
                         new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
-                askedNotif = true;
             }
-        }
-        // 本页是启动页：未同时弹通知权限时，在这里问一次通话权限
-        if (!askedNotif) {
-            askCallPermOnce();
         }
         applyBg();
         applyCallFlags(getIntent());
-        processNtfRoomIntent(getIntent());
         capturePermIntent(getIntent());
 
         root = new FrameLayout(this);
@@ -359,39 +255,17 @@ public class ChatActivity extends Activity {
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
-        try {
-            edgeOn = prefs.getBoolean("edge_last", false);
-            lightIcons = prefs.getBoolean("light_last", false);
-            Logx.INSTANCE.add("[沉浸] 启动恢复 edge=" + edgeOn + " light=" + lightIcons);
-            if (edgeOn) {
-                try { applyEdge(); } catch (Throwable ignored) {}
-            }
-        } catch (Throwable ignored) {}
         maybeShowSplash();
-        try {
-            if (savedInstanceState == null) {
-                SplashLink.INSTANCE.checkOnColdStart(this);
-            }
-        } catch (Throwable ignored) {}
-
         try {
             root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
                 @Override
                 public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                     int top = 0;
-                    int imeBottom = -1;
                     try {
                         if (Build.VERSION.SDK_INT >= 30) {
                             android.graphics.Insets si = insets.getInsets(
                                     WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
                             top = si.top;
-                            try {
-                                imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
-                                lastIme = imeBottom;
-                                if (imeBottom > 0) imeWorks = true;
-                            } catch (Throwable ignored2) {
-                                imeBottom = -1;
-                            }
                         } else {
                             top = insets.getSystemWindowInsetTop();
                         }
@@ -402,198 +276,12 @@ public class ChatActivity extends Activity {
                         pushSatCss();
                         logEdge();
                     }
-                    // 键盘：先读 ime 再决定是否向下传递（避免 WebView 再缩一次）
-                    applyKeyboardInset(imeBottom);
-                    if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
-                        try {
-                            return new WindowInsets.Builder(insets)
-                                    .setInsets(WindowInsets.Type.ime(), android.graphics.Insets.NONE)
-                                    .build();
-                        } catch (Throwable ignored) {
-                            return insets;
-                        }
-                    }
                     return insets;
                 }
             });
             if (Build.VERSION.SDK_INT >= 20) {
                 root.requestApplyInsets();
             }
-            // 键盘动画：跟随底边距（API30+ 且 imeWorks 且 KB_FOLLOW）
-            try {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    root.setWindowInsetsAnimationCallback(new android.view.WindowInsetsAnimation.Callback(
-                            android.view.WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-                        @Override
-                        public void onPrepare(android.view.WindowInsetsAnimation animation) {
-                            try {
-                                boolean ime = false;
-                                try {
-                                    ime = (animation.getTypeMask() & android.view.WindowInsets.Type.ime()) != 0;
-                                } catch (Throwable ignored) {}
-                                Logx.INSTANCE.add("[键盘动画] prepare t=" + android.os.SystemClock.uptimeMillis()
-                                        + " ime类型=" + (ime ? "是" : "否"));
-                                if (ime && KB_FOLLOW && imeWorks && !followBroken) {
-                                    // 新动画打断延迟收尾
-                                    kbLagTailing = false;
-                                    try { root.removeCallbacks(kbLagTail); } catch (Throwable ignored) {}
-                                    kbAnimating = true;
-                                    animFrameCount = 0;
-                                    animImeValues.clear();
-                                    animCapLogged = false;
-                                    animEndAt = 0L;
-                                    animStartAt = android.os.SystemClock.uptimeMillis();
-                                    kbLagMs = readKbLagMs();
-                                    kbSamples.clear();
-                                    kbSamples.add(new long[] { animStartAt, kbPad });
-                                    try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
-                                    try { root.removeCallbacks(kbAnimWatchdog); } catch (Throwable ignored) {}
-                                    if (kbHoldLogActive) {
-                                        try {
-                                            Logx.INSTANCE.add("[键盘保持] 结束 t=" + animStartAt
-                                                    + " 原因=跟随接管");
-                                        } catch (Throwable ignored) {}
-                                        kbHoldLogActive = false;
-                                    }
-                                    try { root.postDelayed(kbAnimWatchdog, 1000); } catch (Throwable ignored) {}
-                                }
-                            } catch (Throwable ignored) {}
-                        }
-                        @Override
-                        public android.view.WindowInsetsAnimation.Bounds onStart(
-                                android.view.WindowInsetsAnimation animation,
-                                android.view.WindowInsetsAnimation.Bounds bounds) {
-                            try {
-                                boolean ime = false;
-                                try {
-                                    ime = (animation.getTypeMask() & android.view.WindowInsets.Type.ime()) != 0;
-                                } catch (Throwable ignored) {}
-                                Logx.INSTANCE.add("[键盘动画] start t=" + android.os.SystemClock.uptimeMillis()
-                                        + " ime类型=" + (ime ? "是" : "否"));
-                                if (ime && kbAnimating) {
-                                    try {
-                                        animTarget = bounds.getUpperBound().bottom;
-                                    } catch (Throwable ignored) {
-                                        animTarget = 0;
-                                    }
-                                    String imePkg = "?";
-                                    try {
-                                        String s = android.provider.Settings.Secure.getString(
-                                                getContentResolver(),
-                                                android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
-                                        if (s != null && s.length() > 0) imePkg = s;
-                                    } catch (Throwable ignored) {}
-                                    try {
-                                        Logx.INSTANCE.add("[键盘跟随] 开始 t=" + android.os.SystemClock.uptimeMillis()
-                                                + " 起=" + kbPad + " 目标=" + animTarget
-                                                + " 延迟=" + kbLagMs + " 输入法=" + imePkg);
-                                    } catch (Throwable ignored) {}
-                                }
-                            } catch (Throwable ignored) {}
-                            return bounds;
-                        }
-                        @Override
-                        public android.view.WindowInsets onProgress(
-                                android.view.WindowInsets insets,
-                                java.util.List<android.view.WindowInsetsAnimation> runningAnimations) {
-                            try {
-                                if (kbAnimating && KB_FOLLOW && imeWorks && !followBroken) {
-                                    int imeNow = 0;
-                                    try {
-                                        imeNow = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
-                                    } catch (Throwable ignored) {}
-                                    int gapBottom = 0;
-                                    int screenH = screenHeightSafe();
-                                    try {
-                                        int[] loc = new int[2];
-                                        root.getLocationOnScreen(loc);
-                                        int rootBottom = loc[1] + root.getHeight();
-                                        gapBottom = Math.max(0, screenH - rootBottom);
-                                    } catch (Throwable ignored) {}
-                                    int follow = Math.max(0, imeNow - gapBottom);
-                                    int beforeCap = follow;
-                                    if (animTarget > 0) {
-                                        int cap = Math.max(0, animTarget - gapBottom);
-                                        if (follow > cap) {
-                                            follow = cap;
-                                            if (!animCapLogged) {
-                                                animCapLogged = true;
-                                                try {
-                                                    Logx.INSTANCE.add("[键盘跟随] 上限 原值=" + beforeCap
-                                                            + " 上限=" + cap);
-                                                } catch (Throwable ignored) {}
-                                            }
-                                        }
-                                    }
-                                    if (shouldSuppressKb(follow, screenH)) {
-                                        follow = Math.min(follow, settledKb);
-                                    }
-                                    long now = android.os.SystemClock.uptimeMillis();
-                                    kbSamples.add(new long[] { now, follow });
-                                    animFrameCount++;
-                                    try { animImeValues.add(imeNow); } catch (Throwable ignored) {}
-                                    int lagged = sampleAt(now - kbLagMs);
-                                    int pad = Math.max(follow, lagged);
-                                    if (pad != kbPad) {
-                                        kbPad = pad;
-                                        updateWebViewTopMargin();
-                                    }
-                                    if (animFrameCount <= 3) {
-                                        try {
-                                            Logx.INSTANCE.add("[键盘跟随] 帧 imeNow=" + imeNow
-                                                    + " pad=" + kbPad + " follow=" + follow);
-                                        } catch (Throwable ignored) {}
-                                    }
-                                }
-                            } catch (Throwable ignored) {}
-                            return insets;
-                        }
-                        @Override
-                        public void onEnd(android.view.WindowInsetsAnimation animation) {
-                            try {
-                                boolean ime = false;
-                                try {
-                                    ime = (animation.getTypeMask() & android.view.WindowInsets.Type.ime()) != 0;
-                                } catch (Throwable ignored) {}
-                                Logx.INSTANCE.add("[键盘动画] end t=" + android.os.SystemClock.uptimeMillis()
-                                        + " ime类型=" + (ime ? "是" : "否"));
-                                if (ime && kbAnimating) {
-                                    long now = android.os.SystemClock.uptimeMillis();
-                                    int finalFollow = sampleLatest();
-                                    kbSamples.add(new long[] { now, finalFollow });
-                                    animEndAt = now;
-                                    if (kbLagMs <= 0) {
-                                        finishKbFollow("正常");
-                                    } else {
-                                        kbLagTailing = true;
-                                        // 保持 kbAnimating=true，让 applyKeyboardInset 仍跳过
-                                        try {
-                                            root.postOnAnimation(kbLagTail);
-                                        } catch (Throwable e) {
-                                            try { root.postDelayed(kbLagTail, 16); } catch (Throwable ignored) {}
-                                        }
-                                    }
-                                }
-                            } catch (Throwable ignored) {}
-                        }
-                    });
-                    Logx.INSTANCE.add("[键盘动画] 已挂载");
-                }
-            } catch (Throwable ignored) {}
-            // API 26–29 及旋转/分屏后重算键盘高度
-            root.getViewTreeObserver().addOnGlobalLayoutListener(
-                    new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
-                        @Override
-                        public void onGlobalLayout() {
-                            try {
-                                if (Build.VERSION.SDK_INT >= 30) {
-                                    applyKeyboardInset(lastIme);
-                                } else {
-                                    applyKeyboardInset(-1);
-                                }
-                            } catch (Throwable ignored) {}
-                        }
-                    });
         } catch (Throwable ignored) {}
 
         setupWebView();
@@ -616,7 +304,6 @@ public class ChatActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         applyCallFlags(intent);
-        processNtfRoomIntent(intent);
         capturePermIntent(intent);
         if (intent != null && ACTION_SETTINGS.equals(intent.getAction())) {
             try {
@@ -671,10 +358,6 @@ public class ChatActivity extends Activity {
     protected void onStop() {
         super.onStop();
         visible = false;
-        try {
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
-                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
-        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -682,21 +365,9 @@ public class ChatActivity extends Activity {
         try { PollService.noteUserPresent(); } catch (Throwable ignored) {}
         super.onResume();
         resumed = true;
-        try {
-            KeyguardManager kg = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-            if (kg == null || !kg.isKeyguardLocked()) {
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
-                        | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
-            }
-        } catch (Throwable ignored) {}
         Notifier.cancelCall(this); // 回到软件，来电界面已在网页里，停掉通知铃声
-        try { Notifier.cancelRing(this); } catch (Throwable ignored) {}
         Notifier.cancelMsgs(this);
         try { PermNotifier.INSTANCE.clearIfGranted(this); } catch (Throwable ignored) {}
-        if (pageLoaded) {
-            maybeOpenFromNtf();
-            flushNtfAcks();
-        }
         if (settingsDialog != null && settingsDialog.isShowing()) {
             refreshPermButtons();
         }
@@ -715,81 +386,7 @@ public class ChatActivity extends Activity {
     }
 
     @Override
-    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
-        try {
-            int act = ev.getActionMasked();
-            if (act == android.view.MotionEvent.ACTION_DOWN) {
-                long t0 = android.os.SystemClock.uptimeMillis();
-                boolean holding = false;
-                try {
-                    holding = kbPad > 0 && hideAt > 0L
-                            && (t0 - hideAt) < KB_HOLD_MS;
-                } catch (Throwable ignored) {}
-                int wh = 0;
-                try { if (webView != null) wh = webView.getHeight(); } catch (Throwable ignored) {}
-                Logx.INSTANCE.add("[点击] DOWN t=" + t0
-                        + " x=" + (int) ev.getRawX() + " y=" + (int) ev.getRawY()
-                        + " ime=" + lastIme + " kbPad=" + kbPad
-                        + " 保持中=" + (holding ? "是" : "否")
-                        + " webView高=" + wh);
-                final long downT = t0;
-                try {
-                    touchDiagHandler.postDelayed(new Runnable() {
-                        @Override public void run() {
-                            try {
-                                long t1 = android.os.SystemClock.uptimeMillis();
-                                boolean wf = false;
-                                boolean ia = false;
-                                boolean at = false;
-                                try {
-                                    if (webView != null) {
-                                        wf = webView.hasFocus();
-                                        android.view.inputmethod.InputMethodManager imm =
-                                                (android.view.inputmethod.InputMethodManager)
-                                                        getSystemService(INPUT_METHOD_SERVICE);
-                                        if (imm != null) {
-                                            ia = imm.isActive(webView);
-                                            at = imm.isAcceptingText();
-                                        }
-                                    }
-                                } catch (Throwable ignored) {}
-                                Logx.INSTANCE.add("[点击后400ms] t=" + t1
-                                        + " ime=" + lastIme + " kbPad=" + kbPad
-                                        + " webFocus=" + wf
-                                        + " imeActive=" + ia
-                                        + " accepting=" + at);
-                            } catch (Throwable ignored) {}
-                        }
-                    }, 400);
-                } catch (Throwable ignored) {}
-            } else if (act == android.view.MotionEvent.ACTION_CANCEL) {
-                long t0 = android.os.SystemClock.uptimeMillis();
-                Logx.INSTANCE.add("[点击] CANCEL t=" + t0
-                        + " x=" + (int) ev.getRawX() + " y=" + (int) ev.getRawY());
-            }
-        } catch (Throwable ignored) {}
-        return super.dispatchTouchEvent(ev);
-    }
-
-    @Override
-    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
-        try {
-            if (event != null && event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
-                int a = event.getAction();
-                if (a == android.view.KeyEvent.ACTION_DOWN || a == android.view.KeyEvent.ACTION_UP) {
-                    long t0 = android.os.SystemClock.uptimeMillis();
-                    Logx.INSTANCE.add("[返回键] t=" + t0
-                            + " action=" + (a == android.view.KeyEvent.ACTION_DOWN ? "DOWN" : "UP")
-                            + " ime=" + lastIme + " kbPad=" + kbPad);
-                }
-            }
-        } catch (Throwable ignored) {}
-        return super.dispatchKeyEvent(event);
-    }
-
-    @Override
     public void onBackPressed() {
-        try { Logx.INSTANCE.add("[返回键] 回调 t=" + android.os.SystemClock.uptimeMillis()); } catch (Throwable ignored) {}
         if (customView != null) {
             chrome.onHideCustomView();
             return;
@@ -977,75 +574,11 @@ public class ChatActivity extends Activity {
         }
     }
 
-
-    private void processNtfRoomIntent(Intent it) {
-        if (it == null) return;
-        int room = it.getIntExtra("ntf_room", 0);
-        if (room > 0) {
-            pendingNtfRoom = room;
-            it.removeExtra("ntf_room");
-            setIntent(it);
-        }
-    }
-
-    private void maybeOpenFromNtf() {
-        if (pendingNtfRoom <= 0) return;
-        if (!pageLoaded) return;
-        final int room = pendingNtfRoom;
-        pendingNtfRoom = 0;
-        String js = "(function t(n){ if (typeof openFromNtf === 'function') { openFromNtf({room: "
-                + room + "}); } else if (n > 0) { setTimeout(function(){ t(n-1); }, 500); } })(10);";
-        runJs(js);
-    }
-
-    private void flushNtfAcks() {
-        if (!pageLoaded) return;
-        try {
-            SharedPreferences st = getSharedPreferences("bg_state", MODE_PRIVATE);
-            String rings = st.getString("ring_ack", "");
-            String ntfs = st.getString("ntf_ack", "");
-            boolean clearRing = false, clearNtf = false;
-            if (rings != null && rings.length() > 0) {
-                String[] parts = rings.split(",");
-                for (String p : parts) {
-                    p = p.trim();
-                    if (p.length() == 0) continue;
-                    String js = "(function t(n){ if (typeof ringAck === 'function') { ringAck("
-                            + JSONObject.quote(p) + "); } else if (n > 0) { setTimeout(function(){ t(n-1); }, 500); } })(10);";
-                    runJs(js);
-                }
-                clearRing = true;
-            }
-            if (ntfs != null && ntfs.length() > 0) {
-                String[] parts = ntfs.split(",");
-                for (String p : parts) {
-                    p = p.trim();
-                    if (p.length() == 0) continue;
-                    String js = "(function t(n){ if (typeof ntfAck === 'function') { ntfAck("
-                            + JSONObject.quote(p) + "); } else if (n > 0) { setTimeout(function(){ t(n-1); }, 500); } })(10);";
-                    runJs(js);
-                }
-                clearNtf = true;
-            }
-            if (clearRing || clearNtf) {
-                SharedPreferences.Editor ed = st.edit();
-                if (clearRing) ed.putString("ring_ack", "");
-                if (clearNtf) ed.putString("ntf_ack", "");
-                ed.apply();
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    /** 点来电通知进来且当前仍锁屏时，才允许在锁屏上显示；解锁后由 onResume/onStop 清掉标志。 */
+    /** 点来电通知进来时，锁屏上也能亮屏显示 */
     private void applyCallFlags(Intent it) {
         if (it != null && it.getBooleanExtra("call", false)) {
-            try {
-                KeyguardManager kg = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-                if (kg != null && kg.isKeyguardLocked()) {
-                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
-                            | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
-                }
-            } catch (Throwable ignored) {}
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
         }
     }
 
@@ -1065,34 +598,6 @@ public class ChatActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             splashShown = true;
             splashRemoved = false;
-            // 启动图期间按沉浸布局，避免页面 edge(true) 后跳一下
-            try {
-                if (Build.VERSION.SDK_INT >= 21) {
-                    getWindow().setStatusBarColor(Color.TRANSPARENT);
-                }
-                if (Build.VERSION.SDK_INT >= 19) {
-                    int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
-                    if (Build.VERSION.SDK_INT >= 23 && lightIcons) {
-                        flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                    }
-                    getWindow().getDecorView().setSystemUiVisibility(flags);
-                }
-                if (Build.VERSION.SDK_INT >= 28) {
-                    try {
-                        android.view.WindowManager.LayoutParams lpw = getWindow().getAttributes();
-                        if (Build.VERSION.SDK_INT >= 30) {
-                            lpw.layoutInDisplayCutoutMode =
-                                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-                        } else {
-                            lpw.layoutInDisplayCutoutMode =
-                                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                        }
-                        getWindow().setAttributes(lpw);
-                    } catch (Throwable ignored2) {}
-                }
-                updateWebViewTopMargin();
-            } catch (Throwable ignored) {}
             splashHandler.postDelayed(new Runnable() {
                 @Override public void run() { removeSplash(true); }
             }, 10000);
@@ -1104,15 +609,11 @@ public class ChatActivity extends Activity {
         if (splashRemoved) return;
         splashRemoved = true;
         final ImageView v = splashView;
-        if (v == null) {
-            restoreAfterSplash();
-            return;
-        }
+        if (v == null) return;
         if (!animated) {
             try { root.removeView(v); } catch (Throwable ignored) {}
             try { v.setImageDrawable(null); } catch (Throwable ignored) {}
             splashView = null;
-            restoreAfterSplash();
             return;
         }
         try {
@@ -1125,7 +626,6 @@ public class ChatActivity extends Activity {
                     try { root.removeView(v); } catch (Throwable ignored) {}
                     try { v.setImageDrawable(null); } catch (Throwable ignored) {}
                     if (splashView == v) splashView = null;
-                    restoreAfterSplash();
                 }
             });
             v.startAnimation(a);
@@ -1133,17 +633,7 @@ public class ChatActivity extends Activity {
             try { root.removeView(v); } catch (Throwable ignored) {}
             try { v.setImageDrawable(null); } catch (Throwable ignored) {}
             splashView = null;
-            restoreAfterSplash();
         }
-    }
-
-    /** 启动图撤掉后恢复页面真实的 edgeOn 状态 */
-    private void restoreAfterSplash() {
-        try {
-            applyEdge();
-            updateWebViewTopMargin();
-            pushSatCss();
-        } catch (Throwable ignored) {}
     }
 
     // ---------------------------------------------------------------- WebView 设置
@@ -1388,20 +878,6 @@ public class ChatActivity extends Activity {
         cbBg.setChecked(prefs.getBoolean("bg_on", true));
         box.addView(cbBg);
 
-        TextView tKbLag = new TextView(this);
-        tKbLag.setText("\n键盘跟随延迟（毫秒）（临时调试项）");
-        box.addView(tKbLag);
-        final EditText eKbLag = new EditText(this);
-        eKbLag.setSingleLine(true);
-        eKbLag.setInputType(InputType.TYPE_CLASS_NUMBER);
-        eKbLag.setHint("0~400，默认 110");
-        try {
-            eKbLag.setText(String.valueOf(prefs.getInt("kb_follow_lag_ms", 110)));
-        } catch (Throwable ignored) {
-            eKbLag.setText("110");
-        }
-        box.addView(eKbLag);
-
         TextView permTitle = new TextView(this);
         permTitle.setText("共享与控制权限");
         permTitle.setTextSize(14f);
@@ -1501,15 +977,6 @@ public class ChatActivity extends Activity {
                         prefs.edit().putString("chat_url", chatUrl).putString("video_url", videoUrl)
                                 .putBoolean("show_poster", cbPoster.isChecked())
                                 .putBoolean("bg_on", cbBg.isChecked()).apply();
-                try {
-                    int lag = 110;
-                    try { lag = Integer.parseInt(eKbLag.getText().toString().trim()); } catch (Throwable ignored) {}
-                    if (lag < 0) lag = 0;
-                    if (lag > 400) lag = 400;
-                    prefs.edit().putInt("kb_follow_lag_ms", lag).apply();
-                    Logx.INSTANCE.add("[设置] 键盘跟随延迟=" + lag);
-                } catch (Throwable ignored) {}
-
                         boolean addrChanged = !chatUrl.equals(oldChat) || !videoUrl.equals(oldVideo);
                         boolean bgChanged = cbBg.isChecked() != oldBg;
                         if (bgChanged) applyBg();
@@ -1634,31 +1101,11 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
-            // 启动图还在时保持；聊天 host 恢复上次沉浸；其它页重置
-            if (splashShown && !splashRemoved) {
-                // keep
-            } else {
-                try {
-                    String host = hostOf(url != null ? url : "");
-                    String chatH = hostOf(chatUrl != null ? chatUrl : "");
-                    Logx.INSTANCE.add("[沉浸] 页面开始 host=" + host
-                            + " edge=" + edgeOn + " light=" + lightIcons);
-                    if (chatH.length() > 0 && host.equals(chatH)) {
-                        boolean wantEdge = prefs.getBoolean("edge_last", false);
-                        boolean wantLight = prefs.getBoolean("light_last", false);
-                        if (edgeOn != wantEdge || lightIcons != wantLight) {
-                            edgeOn = wantEdge;
-                            lightIcons = wantLight;
-                            try { applyEdge(); } catch (Throwable ignored) {}
-                        }
-                    } else {
-                        if (edgeOn || lightIcons) {
-                            edgeOn = false;
-                            lightIcons = false;
-                            try { applyEdge(); } catch (Throwable ignored) {}
-                        }
-                    }
-                } catch (Throwable ignored) {}
+            // 主框架开始加载新页面：重置沉浸，避免聊天页的 edge 带到视频页
+            if (edgeOn) {
+                edgeOn = false;
+                lightIcons = false;
+                try { applyEdge(); } catch (Throwable ignored) {}
             }
             if (shareBridge != null) shareBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
@@ -1684,9 +1131,6 @@ public class ChatActivity extends Activity {
             runJs(PROBE_JS);
             runJs(SHIM_JS);
             applyPendingWebLogout();
-            pageLoaded = true;
-            maybeOpenFromNtf();
-            flushNtfAcks();
         }
 
         @Override
@@ -1894,7 +1338,6 @@ public class ChatActivity extends Activity {
         }
     }
 
-
     private void applyEdge() {
         try {
             if (Build.VERSION.SDK_INT >= 21) {
@@ -1956,339 +1399,11 @@ public class ChatActivity extends Activity {
                 lp = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             }
-            boolean splashOn = splashShown && !splashRemoved;
-            int top = (edgeOn || splashOn) ? 0 : Math.max(0, topInset);
-            int bottom = Math.max(0, kbPad);
-            if (lp.topMargin == top && lp.bottomMargin == bottom) return;
-            lp.topMargin = top;
-            lp.bottomMargin = bottom;
+            lp.topMargin = edgeOn ? 0 : Math.max(0, topInset);
             webView.setLayoutParams(lp);
         } catch (Throwable ignored) {
         }
     }
-
-    private int screenHeightSafe() {
-        int screenH = getResources().getDisplayMetrics().heightPixels;
-        try {
-            android.view.Display disp = getWindowManager().getDefaultDisplay();
-            android.graphics.Point pt = new android.graphics.Point();
-            disp.getRealSize(pt);
-            if (pt.y > 0) screenH = pt.y;
-        } catch (Throwable ignored) {}
-        return screenH;
-    }
-
-    /** 与 applyKeyboardInset 共用的压制判断（raw overlap 相对 settledKb） */
-    private boolean shouldSuppressKb(int rawOverlap, int screenH) {
-        try {
-            if (settledKb <= 0) return false;
-            if (rawOverlap <= settledKb) return false;
-            long now = android.os.SystemClock.uptimeMillis();
-            if (hideAt <= 0L || now - hideAt >= 1500L) return false;
-            int bumpLimit = (int) (screenH * 0.08f);
-            return (rawOverlap - settledKb) <= bumpLimit;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private int readKbLagMs() {
-        try {
-            int v = prefs != null ? prefs.getInt("kb_follow_lag_ms", 110) : 110;
-            if (v < 0) v = 0;
-            if (v > 400) v = 400;
-            return v;
-        } catch (Throwable ignored) {
-            return 110;
-        }
-    }
-
-    private int sampleLatest() {
-        try {
-            if (kbSamples.isEmpty()) return kbPad;
-            long[] last = kbSamples.get(kbSamples.size() - 1);
-            return (int) last[1];
-        } catch (Throwable ignored) {
-            return kbPad;
-        }
-    }
-
-    /** 时间 ≤ t 的最后一个样本的 pad；没有则用起点 */
-    private int sampleAt(long t) {
-        try {
-            if (kbSamples.isEmpty()) return kbPad;
-            int val = (int) kbSamples.get(0)[1];
-            for (int i = 0; i < kbSamples.size(); i++) {
-                long[] s = kbSamples.get(i);
-                if (s[0] <= t) val = (int) s[1];
-                else break;
-            }
-            return val;
-        } catch (Throwable ignored) {
-            return kbPad;
-        }
-    }
-
-    private void finishKbFollow(String why) {
-        try {
-            boolean wasAnim = kbAnimating || kbLagTailing;
-            if (!wasAnim) return;
-            kbAnimating = false;
-            kbLagTailing = false;
-            try { if (root != null) root.removeCallbacks(kbAnimWatchdog); } catch (Throwable ignored) {}
-            try { if (root != null) root.removeCallbacks(kbLagTail); } catch (Throwable ignored) {}
-            long now = android.os.SystemClock.uptimeMillis();
-            long dur = animStartAt > 0L ? (now - animStartAt) : 0L;
-            long lagTail = (animEndAt > 0L) ? (now - animEndAt) : 0L;
-            int distinct = animImeValues.size();
-            try {
-                Logx.INSTANCE.add("[键盘跟随] 帧 结束帧 pad=" + kbPad);
-            } catch (Throwable ignored) {}
-            try {
-                Logx.INSTANCE.add("[键盘跟随] 结束 t=" + now
-                        + " 帧数=" + animFrameCount
-                        + " 用时=" + dur + "毫秒"
-                        + " 不同取值=" + distinct
-                        + " 原因=" + why
-                        + " 延迟收尾=" + lagTail + "ms");
-            } catch (Throwable ignored) {}
-            if (distinct <= 1 && dur > 100L && !"延迟收尾".equals(why)) {
-                // 仅在真正动画阶段判定；延迟收尾阶段不改 followBroken
-                if (animFrameCount > 0) {
-                    followBroken = true;
-                    try {
-                        Logx.INSTANCE.add("[键盘跟随] 不可用 原因=imeNow不随进度变化");
-                    } catch (Throwable ignored) {}
-                }
-            }
-            try {
-                if (root != null) {
-                    root.post(new Runnable() {
-                        @Override public void run() {
-                            try { applyKeyboardInset(lastIme); } catch (Throwable ignored) {}
-                        }
-                    });
-                } else {
-                    applyKeyboardInset(lastIme);
-                }
-            } catch (Throwable ignored) {}
-        } catch (Throwable ignored) {}
-    }
-
-    /**
-     * 键盘高度补偿：只改 WebView 的 bottomMargin。
-     * API 30+ 且 imeWorks：min(ime,可见) + 快速反转时压制短暂偏高的 ime。
-     */
-    private void applyKeyboardInset(int imeBottomFromInsets) {
-        try {
-            if (root == null) return;
-            int[] loc = new int[2];
-            root.getLocationOnScreen(loc);
-            int rootBottom = loc[1] + root.getHeight();
-            int screenH = getResources().getDisplayMetrics().heightPixels;
-            try {
-                android.view.Display disp = getWindowManager().getDefaultDisplay();
-                android.graphics.Point pt = new android.graphics.Point();
-                disp.getRealSize(pt);
-                if (pt.y > 0) screenH = pt.y;
-            } catch (Throwable ignored) {}
-
-            if (lastKbScreenH == 0) lastKbScreenH = screenH;
-            if (screenH != lastKbScreenH) {
-                if (kbHoldLogActive) {
-                    try {
-                        long n2 = android.os.SystemClock.uptimeMillis();
-                        long held = hideAt > 0L ? (n2 - hideAt) : 0L;
-                        Logx.INSTANCE.add("[键盘保持] 结束 t=" + n2 + " 保持了=" + held + "毫秒 原因=屏幕变化");
-                    } catch (Throwable ignored) {}
-                    kbHoldLogActive = false;
-                }
-                if (kbAnimating || kbLagTailing) {
-                    kbAnimating = false;
-                    kbLagTailing = false;
-                    try { root.removeCallbacks(kbAnimWatchdog); } catch (Throwable ignored) {}
-                    try { root.removeCallbacks(kbLagTail); } catch (Throwable ignored) {}
-                }
-                settledKb = 0;
-                heldKb = 0;
-                heldSince = 0L;
-                hideAt = 0L;
-                lastKbScreenH = screenH;
-                try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
-                if (kbPad != 0) {
-                    kbPad = 0;
-                    updateWebViewTopMargin();
-                }
-            }
-
-            int ime = imeBottomFromInsets;
-            if (Build.VERSION.SDK_INT >= 30 && ime < 0) {
-                ime = lastIme;
-            }
-            int imeKb = Math.max(0, ime);
-            android.graphics.Rect visRect = new android.graphics.Rect();
-            root.getWindowVisibleDisplayFrame(visRect);
-            int visKb = Math.max(0, rootBottom - visRect.bottom);
-            int gapBottom = Math.max(0, screenH - rootBottom);
-            // ime 从屏幕底量起需减导航栏；vis 已是盖进根视图的高度，不能再减
-            int imeOverlap = Math.max(0, imeKb - gapBottom);
-            int visOverlap = visKb;
-            int thresh = (int) (screenH * 0.15f);
-            long now = SystemClock.uptimeMillis();
-
-            int overlap;
-            String source;
-            if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
-                if (imeKb == 0) {
-                    overlap = 0;
-                    source = "ime";
-                } else if (visOverlap >= thresh) {
-                    overlap = Math.min(imeOverlap, visOverlap);
-                    source = "ime+可见";
-                } else {
-                    overlap = imeOverlap;
-                    source = "ime";
-                }
-            } else if (Build.VERSION.SDK_INT >= 30 && imeKb > 0) {
-                overlap = imeOverlap;
-                source = "ime";
-            } else {
-                overlap = visOverlap;
-                if (overlap < thresh) overlap = 0;
-                source = "可见区域";
-            }
-
-            // 在原始 overlap 变化时结算 settled：上一段 held 持续 ≥500ms 才记入
-            int rawKb = overlap;
-            long heldMs = 0L;
-            if (rawKb != heldKb) {
-                if (heldKb > 0 && heldSince > 0L) {
-                    heldMs = now - heldSince;
-                    if (heldMs >= 500L) {
-                        if (settledKb <= 0) settledKb = heldKb;
-                        else settledKb = Math.min(settledKb, heldKb);
-                    }
-                }
-                // hideAt 只在「由有键盘变为无」的那一刻设置（所有路径）
-                if (rawKb == 0 && heldKb > 0) {
-                    hideAt = now;
-                }
-                // 保持期内键盘又弹出 → 保持结束（仅日志）
-                if (rawKb > 0 && kbHoldLogActive) {
-                    try {
-                        long held = hideAt > 0L ? (now - hideAt) : 0L;
-                        Logx.INSTANCE.add("[键盘保持] 结束 t=" + now + " 保持了=" + held + "毫秒 原因=键盘又弹出");
-                    } catch (Throwable ignored) {}
-                    kbHoldLogActive = false;
-                }
-                heldKb = rawKb;
-                heldSince = now;
-                heldMs = 0L;
-            } else if (heldSince > 0L) {
-                heldMs = now - heldSince;
-            }
-
-
-            // 诊断：原始键盘事件（变化才记，含被压制的）
-            try {
-                if (imeKb != lastRawImeKb || visKb != lastRawVisKb || gapBottom != lastRawGap) {
-                    lastRawImeKb = imeKb;
-                    lastRawVisKb = visKb;
-                    lastRawGap = gapBottom;
-                    String visIme = "-1";
-                    try {
-                        if (Build.VERSION.SDK_INT >= 30) {
-                            android.view.WindowInsets ri = root.getRootWindowInsets();
-                            if (ri != null) {
-                                visIme = ri.isVisible(android.view.WindowInsets.Type.ime()) ? "是" : "否";
-                            }
-                        }
-                    } catch (Throwable ignored) {}
-                    boolean holdingNow = kbPad > 0 && rawKb == 0 && hideAt > 0L
-                            && (now - hideAt) < KB_HOLD_MS;
-                    Logx.INSTANCE.add("[键盘原始] t=" + now
-                            + " imeKb=" + imeKb + " visKb=" + visKb
-                            + " 屏幕底距=" + gapBottom
-                            + " 可见ime=" + visIme
-                            + " 保持中=" + (holdingNow ? "是" : "否"));
-                }
-            } catch (Throwable ignored) {}
-
-            boolean suppressed = false;
-            int useKb = rawKb;
-            if (rawKb > 0 && shouldSuppressKb(rawKb, screenH)) {
-                suppressed = true;
-                long delay = Math.max(0L, hideAt + 1500L - now);
-                // 跟随动画中不 postDelayed
-                if (!kbAnimating) {
-                    try {
-                        root.removeCallbacks(kbRecheck);
-                        root.postDelayed(kbRecheck, delay);
-                    } catch (Throwable ignored) {}
-                }
-                useKb = settledKb;
-            }
-
-            int pad = Math.max(0, useKb);
-
-            // 跟随动画 / 延迟收尾中：不改 kbPad、不悬停、不 postDelayed
-            if ((kbAnimating || kbLagTailing) && KB_FOLLOW && imeWorks && !followBroken) {
-                return;
-            }
-
-            // 收起后约 KB_HOLD_MS 内保持底部边距，避免键盘透明区仍吃触摸
-            boolean holding = false;
-            long holdLeft = 0L;
-            long heldFor = 0L;
-            if (rawKb == 0 && kbPad > 0 && hideAt > 0L && now - hideAt < KB_HOLD_MS) {
-                holding = true;
-                holdLeft = hideAt + KB_HOLD_MS - now;
-                pad = kbPad;
-                if (!kbHoldLogActive) {
-                    kbHoldLogActive = true;
-                    try {
-                        Logx.INSTANCE.add("[键盘保持] 进入 t=" + now + " kbPad=" + kbPad);
-                    } catch (Throwable ignored) {}
-                }
-                try {
-                    root.removeCallbacks(kbRecheck);
-                    root.postDelayed(kbRecheck, Math.max(1L, holdLeft));
-                } catch (Throwable ignored) {}
-            } else if (rawKb == 0 && hideAt > 0L) {
-                heldFor = now - hideAt;
-                // 保持期已过：允许清零；不要在保持期间 removeCallbacks
-                if (kbHoldLogActive && (now - hideAt) >= KB_HOLD_MS) {
-                    try {
-                        Logx.INSTANCE.add("[键盘保持] 结束 t=" + now + " 保持了=" + heldFor + "毫秒 原因=定时");
-                    } catch (Throwable ignored) {}
-                    kbHoldLogActive = false;
-                }
-            }
-
-            if (pad != kbPad) {
-                try {
-                    String holdExtra = holding
-                            ? (" 保持=是 hold=" + holdLeft)
-                            : (rawKb == 0 && heldFor > 0L
-                                    ? (" 保持=否 保持了=" + heldFor + "毫秒")
-                                    : " 保持=否");
-                    Logx.INSTANCE.add("[键盘] ime=" + ime + " 屏幕底距=" + gapBottom
-                            + " overlap=" + useKb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT
-                            + " 来源=" + source + " imeWorks=" + imeWorks
-                            + " imeKb=" + imeKb + " visKb=" + visKb
-                            + " imeOverlap=" + imeOverlap + " visOverlap=" + visOverlap
-                            + " 压制=" + (suppressed ? "是" : "否")
-                            + " settled=" + settledKb
-                            + " held=" + heldMs + "毫秒"
-                            + holdExtra);
-                } catch (Throwable ignored) {}
-                kbPad = pad;
-                updateWebViewTopMargin();
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
 
     private void pushSatCss() {
         try {
@@ -2346,55 +1461,11 @@ public class ChatActivity extends Activity {
         }
     }
 
-
-    /** 通话默认开时，启动页一次性请求麦克风/摄像头；靠 call_perm_asked 只问一次。 */
-    private void askCallPermOnce() {
-        try {
-            if (!DeviceReg.INSTANCE.isCallAllowed(this)) return;
-            boolean needAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                    != PackageManager.PERMISSION_GRANTED;
-            boolean needCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-                    != PackageManager.PERMISSION_GRANTED;
-            if (!needAudio && !needCam) return;
-            if (prefs == null) prefs = getSharedPreferences("app_prefs", MODE_PRIVATE);
-            if (prefs.getBoolean("call_perm_asked", false)) return;
-            prefs.edit().putBoolean("call_perm_asked", true).apply();
-            ArrayList<String> need = new ArrayList<String>();
-            if (needAudio) need.add(Manifest.permission.RECORD_AUDIO);
-            if (needCam) need.add(Manifest.permission.CAMERA);
-            ActivityCompat.requestPermissions(this, need.toArray(new String[0]), REQ_CALL_PERM);
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < need.size(); i++) {
-                if (i > 0) sb.append(',');
-                sb.append(need.get(i).substring(need.get(i).lastIndexOf('.') + 1));
-            }
-            Logx.INSTANCE.add("通话权限：启动页首次请求 " + sb.toString());
-        } catch (Throwable e) {
-            try { Logx.INSTANCE.add("通话权限检查失败 " + e.getClass().getSimpleName()); } catch (Throwable ignored) {}
-        }
-    }
-
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_MEDIA) {
             if (Build.VERSION.SDK_INT >= 21) onMediaPermissionResult();
-        } else if (requestCode == REQ_NOTIF) {
-            askCallPermOnce();
-        } else if (requestCode == REQ_CALL_PERM) {
-            try {
-                StringBuilder sb = new StringBuilder("通话权限结果：");
-                for (int i = 0; i < permissions.length; i++) {
-                    if (i > 0) sb.append("，");
-                    String name = permissions[i];
-                    int dot = name.lastIndexOf('.');
-                    if (dot >= 0) name = name.substring(dot + 1);
-                    boolean ok = grantResults != null && i < grantResults.length
-                            && grantResults[i] == PackageManager.PERMISSION_GRANTED;
-                    sb.append(name).append(ok ? "已授权" : "被拒绝");
-                }
-                Logx.INSTANCE.add(sb.toString());
-            } catch (Throwable ignored) {}
         } else if (requestCode == REQ_STORAGE) {
             final String name = pendingName;
             final byte[] bytes = pendingBytes;
@@ -2572,60 +1643,6 @@ public class ChatActivity extends Activity {
             });
         }
 
-
-        // 带聊天室编号的通用通知；id 与后台 x-ntf 共用去重（ntf_done / ntf_ack）
-        @JavascriptInterface
-        public void notifyRoom(final String title, final String body, final String id, final int room) {
-            final String safeId = id == null ? "" : id.trim();
-            if (safeId.length() == 0) return;
-            try {
-                SharedPreferences st = getSharedPreferences("bg_state", MODE_PRIVATE);
-                java.util.ArrayList<String> done = new java.util.ArrayList<String>();
-                String rawDone = st.getString("ntf_done", "");
-                if (rawDone != null && rawDone.length() > 0) {
-                    for (String s : rawDone.split(",")) {
-                        s = s.trim();
-                        if (s.length() > 0) done.add(s);
-                    }
-                }
-                if (done.contains(safeId)) return;
-                done.add(safeId);
-                while (done.size() > 30) done.remove(0);
-                java.util.ArrayList<String> ack = new java.util.ArrayList<String>();
-                String rawAck = st.getString("ntf_ack", "");
-                if (rawAck != null && rawAck.length() > 0) {
-                    for (String s : rawAck.split(",")) {
-                        s = s.trim();
-                        if (s.length() > 0) ack.add(s);
-                    }
-                }
-                if (!ack.contains(safeId)) {
-                    ack.add(safeId);
-                    while (ack.size() > 30) ack.remove(0);
-                }
-                StringBuilder dsb = new StringBuilder();
-                for (int i = 0; i < done.size(); i++) {
-                    if (i > 0) dsb.append(',');
-                    dsb.append(done.get(i));
-                }
-                StringBuilder asb = new StringBuilder();
-                for (int i = 0; i < ack.size(); i++) {
-                    if (i > 0) asb.append(',');
-                    asb.append(ack.get(i));
-                }
-                st.edit().putString("ntf_done", dsb.toString()).putString("ntf_ack", asb.toString()).apply();
-            } catch (Throwable ignored) {}
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    Notifier.showNtfMsg(ChatActivity.this,
-                            title == null ? "" : title,
-                            body == null ? "" : body,
-                            safeId, room);
-                }
-            });
-        }
-
         // 把登录信息交给后台查询服务
         @JavascriptInterface
         public void auth(String n, String t, String g, String l) {
@@ -2703,14 +1720,6 @@ public class ChatActivity extends Activity {
                     try {
                         edgeOn = on;
                         applyEdge();
-                        try {
-                            String u = webView != null ? webView.getUrl() : null;
-                            String h = hostOf(u != null ? u : "");
-                            String chatH = hostOf(chatUrl != null ? chatUrl : "");
-                            if (chatH.length() > 0 && h.equals(chatH)) {
-                                prefs.edit().putBoolean("edge_last", on).apply();
-                            }
-                        } catch (Throwable ignored) {}
                     } catch (Throwable ignored) {}
                 }
             });
@@ -2724,45 +1733,6 @@ public class ChatActivity extends Activity {
                     try {
                         lightIcons = lightBackground;
                         applyEdge();
-                        try {
-                            String u = webView != null ? webView.getUrl() : null;
-                            String h = hostOf(u != null ? u : "");
-                            String chatH = hostOf(chatUrl != null ? chatUrl : "");
-                            if (chatH.length() > 0 && h.equals(chatH)) {
-                                prefs.edit().putBoolean("light_last", lightBackground).apply();
-                            }
-                        } catch (Throwable ignored) {}
-                    } catch (Throwable ignored) {}
-                }
-            });
-        }
-
-
-        @JavascriptInterface
-        public void kbHide() {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        String u = webView != null ? webView.getUrl() : null;
-                        String h = hostOf(u != null ? u : "");
-                        String chatH = hostOf(chatUrl != null ? chatUrl : "");
-                        if (chatH.length() == 0 || !h.equals(chatH)) {
-                            return;
-                        }
-                        if (!(lastIme > 0 || kbPad > 0)) {
-                            return;
-                        }
-                        try {
-                            WindowInsetsControllerCompat ic =
-                                    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-                            if (ic != null) {
-                                ic.hide(WindowInsetsCompat.Type.ime());
-                            }
-                        } catch (Throwable ignored) {}
-                        try {
-                            Logx.INSTANCE.add("[键盘] 页面请求收起 t=" + android.os.SystemClock.uptimeMillis());
-                        } catch (Throwable ignored) {}
                     } catch (Throwable ignored) {}
                 }
             });

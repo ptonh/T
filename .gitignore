@@ -1,3 +1,5 @@
 *.keystore
 app/phoneshare.keystore
 local.properties
+# 电视版明文账号（不要提交、不要发给别人）
+tv_account.properties

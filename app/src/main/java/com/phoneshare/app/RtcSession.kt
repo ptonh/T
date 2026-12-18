@@ -105,12 +105,14 @@ class RtcSession(
     private var track: VideoTrack? = null
     private var capW = 0
     private var capH = 0
+    /** 仅 MODE_VIDEO：摄像头被系统抢走等 */
     @Volatile private var camLost = false
     @Volatile private var camSentLost = false
     @Volatile private var camLostLogKey = ""
     private var lastCamRetryAt = 0L
     private var camRetryFailCount = 0
     private var lastCamRetryLogAt = 0L
+    /** initCallMedia 是否成功打开了摄像头 */
     @Volatile private var camCaptureOn = false
     @Volatile private var curChan: DataChannel? = null
 
@@ -296,9 +298,15 @@ class RtcSession(
                     camLostLogKey = key
                     try { Logx.add("摄像头事件 $ev" + (if (err.isNullOrEmpty()) "" else " $err")) } catch (_: Throwable) {}
                 }
-                override fun onCameraError(errorDescription: String?) { markLost("onCameraError", errorDescription) }
-                override fun onCameraDisconnected() { markLost("onCameraDisconnected", null) }
-                override fun onCameraFreezed(errorDescription: String?) { markLost("onCameraFreezed", errorDescription) }
+                override fun onCameraError(errorDescription: String?) {
+                    markLost("onCameraError", errorDescription)
+                }
+                override fun onCameraDisconnected() {
+                    markLost("onCameraDisconnected", null)
+                }
+                override fun onCameraFreezed(errorDescription: String?) {
+                    markLost("onCameraFreezed", errorDescription)
+                }
                 override fun onCameraOpening(cameraName: String?) {}
                 override fun onFirstFrameAvailable() {
                     if (camLost) {
@@ -308,7 +316,9 @@ class RtcSession(
                         try { Logx.add("摄像头已恢复") } catch (_: Throwable) {}
                     }
                 }
-                override fun onCameraClosed() { markLost("onCameraClosed", null) }
+                override fun onCameraClosed() {
+                    markLost("onCameraClosed", null)
+                }
             }
             val cap = en.createCapturer(name, events)
             if (cap == null) {
@@ -812,6 +822,7 @@ class RtcSession(
                 if (now - lastSizeChk >= 1000) {
                     lastSizeChk = now
                     if (callMode == MODE_SCREEN) checkOrientation()
+                    // 仅远程视频：摄像头被抢时通知网页，并周期性尝试恢复；音频与通话不断
                     if (callMode == MODE_VIDEO && camCaptureOn) {
                         if (camLost != camSentLost) {
                             val msg = if (camLost) "cam:0" else "cam:1"
@@ -824,12 +835,13 @@ class RtcSession(
                         if (camLost && now - lastCamRetryAt >= 3000L) {
                             lastCamRetryAt = now
                             val fps = if (cfg.fps in 15..60) cfg.fps else FPS
+                            var ok = false
                             try { capturer?.stopCapture() } catch (e: Throwable) {
                                 try { Logx.add("摄像头重试 stop 失败: " + e.message) } catch (_: Throwable) {}
                             }
                             try {
                                 capturer?.startCapture(capW, capH, fps)
-                                try { Logx.add("摄像头重试 startCapture 已调用") } catch (_: Throwable) {}
+                                ok = true
                             } catch (e: Throwable) {
                                 camRetryFailCount++
                                 val shouldLog = camRetryFailCount <= 3 || now - lastCamRetryLogAt >= 30_000L
@@ -837,6 +849,9 @@ class RtcSession(
                                     lastCamRetryLogAt = now
                                     try { Logx.add("摄像头重试 start 失败 #" + camRetryFailCount + ": " + e.message) } catch (_: Throwable) {}
                                 }
+                            }
+                            if (ok) {
+                                try { Logx.add("摄像头重试 startCapture 已调用") } catch (_: Throwable) {}
                             }
                         }
                     }
